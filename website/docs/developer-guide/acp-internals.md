@@ -43,6 +43,43 @@ message; actual partial assistant text remains visible. Terminal outcomes come
 from the gateway's structured execution result, not from assistant prose or a
 session-wide cancellation flag.
 
+### Prompt cache state (`_meta.hermes.promptCacheWarmUntil`)
+
+A client can show whether the next message reads the provider's prompt cache
+or pays for the whole context again, as the desktop and CLI status bars and
+`/usage` do. Hermes sends the end of the session's cache window under ACP's
+`_meta` extension point, in the `hermes` namespace that also holds
+`sessionProvenance`, on a `session_info_update` that carries nothing else:
+
+```json
+{
+  "sessionUpdate": "session_info_update",
+  "_meta": { "hermes": { "promptCacheWarmUntil": 1796611200.5 } }
+}
+```
+
+- The value is Unix time in seconds. `0` means the cache is cold now: a model
+  switch, reset or compaction rewrote the prompt. `null` means Hermes no
+  longer knows the window.
+- It is sent when the end changes: after a model call, after an idle
+  keep-alive extended the window, and when the cache is invalidated. While the
+  window is unknown and stays unknown (a route with no known cache life, a
+  session before its first call) nothing is sent; an invalidation is still
+  reported as `0`.
+- A known end is stated again, in a notification that follows the reply, after
+  `session/new`, `session/load`, `session/resume` and `session/fork`, and after
+  a model switch, `/reset` or `/compress`. It comes from the saved clock when
+  no agent holds the session, so a client that attaches after a restart does
+  not have to wait for a turn.
+- Nothing is sent when the window simply runs out. A client compares the end
+  with the current time.
+
+It is the figure `agent/prompt_cache_clock.py::prompt_cache_warm_until`
+computes. For routes without a documented cache lifetime that figure is an
+estimate, so treat it as a hint for the user, not a guarantee of billing. The
+time is the gateway host's clock: a client on another machine compares it with
+its own.
+
 ## Major components
 
 ### `HermesACPAgent`

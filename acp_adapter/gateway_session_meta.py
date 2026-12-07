@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 import logging
+import math
 from pathlib import Path
 
 from acp.schema import (
@@ -18,6 +19,7 @@ from acp.schema import (
 from acp_adapter.modes import (
     DEFAULT_EDIT_APPROVAL_POLICY, DEFAULT_MODE, EDIT_APPROVAL_POLICY_CONFIG_ID, EDIT_APPROVAL_POLICY_TO_MODE, MODES,
 )
+from hermes_cli.gateway_connection import usage_warm_until
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +170,27 @@ def usage_update(stats: dict) -> UsageUpdate | None:
     if type(size) is not int or size <= 0:
         return None
     return UsageUpdate(session_update="usage_update", size=size, used=max(int(stats.get("context_tokens") or 0), 0))
+
+
+def cache_end(stats) -> tuple[bool, float | None]:
+    """``(speaks, end)``: whether the owner's usage dict says anything about when the session's prompt
+    cache goes cold, and that end in epoch seconds (``0.0``: cold now, the next request rewrites the
+    prefix; None: unknown now). The rule is the other viewers' (``usage_warm_until``): a complete dict
+    or the cold frame speaks. An end no JSON number carries reads as unknown."""
+    try:
+        speaks, end = usage_warm_until(stats)
+    except OverflowError:  # an integer no float holds
+        return True, None
+    return speaks, end if end is not None and math.isfinite(end) and end >= 0 else None
+
+
+def cache_end_update(end: float | None) -> SessionInfoUpdate:
+    """``_meta.hermes.promptCacheWarmUntil`` for a client's own live/cold indicator: the end the status
+    bars and ``/usage`` show (``agent/prompt_cache_clock.py::prompt_cache_warm_until``), ``null`` when
+    unknown now. It rides a ``session_info_update`` with no other field: a ``usage_update`` needs a
+    context window, and the owner's cold frame and a session no agent holds have none."""
+    return SessionInfoUpdate(session_update="session_info_update",
+                             field_meta={"hermes": {"promptCacheWarmUntil": end}})
 
 
 def turn_usage(stats) -> Usage | None:
