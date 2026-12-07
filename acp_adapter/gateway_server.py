@@ -121,6 +121,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         self._configs = {}
         # Session -> the owner's latest usage dict (``session.usage`` / ``session.stats``).
         self._usage = {}
+        # Session -> the prompt cache's end the editor was last told (``cache_end_update``); none = unknown.
+        self._cache_ends = {}
         self._background = set()
 
     def on_connect(self, conn):
@@ -209,11 +211,18 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         is projected from the snapshot itself: the editor is never left showing Default while the owner
         enforces Accept Edits / Don't Ask (#141338 ACP-7)."""
         async with self._changed:  # its pending rows and controls may settle or block a waiter
+            held = self._snapshots.get(session_id) or {}
+            # Events past this snapshot's watermark were projected while it was read: theirs is the newer state.
+            overtaken = (held.get("replay_epoch") == snapshot.get("replay_epoch")
+                         and held.get("last_sequence", 0) > snapshot.get("last_sequence", 0))
             self._snapshots[session_id] = snapshot
             if resumes is not None:
                 self._adopted[session_id] = resumes
             self._changed.notify_all()
-        await self._project_mode(session_id, self._editor_id(session_id), snapshot.get("info") or {}, client=client)
+        info, editor_id = snapshot.get("info") or {}, self._editor_id(session_id)
+        if not overtaken:
+            await self._project_cache_end(session_id, editor_id, info.get("usage"), restate=True)
+        await self._project_mode(session_id, editor_id, info, client=client)
 
     async def _request_live_reasoning(self, client, session_id):
         """Ask the owner to stream this session's reasoning (``show_reasoning``), as the CLI does.
@@ -1052,6 +1061,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
 
     async def _project_session_state(self, kind, sid, editor_id, payload, event):
         if kind == "session.usage":
+            await self._project_cache_end(sid, editor_id, payload)  # first: decided before anything is awaited
             await self._project_usage(sid, editor_id, payload)
             return
         if kind == "session.tools_changed":
@@ -1127,6 +1137,18 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         self._usage[sid] = stats
         if self._conn and (update := usage_update(stats)) is not None:
             await self._conn.session_update(session_id=editor_id, update=update)
+
+    async def _project_cache_end(self, sid, editor_id, usage, restate=False):
+        """When the session's prompt cache goes cold, as ``cache_end_update``: the owner's ``session.usage``
+        frames tell a change, and an adopted snapshot states the end it knows again (*restate*: an editor
+        that loads a session may hold nothing). Decided before the send, so the newest observation wins."""
+        from acp_adapter.gateway_session_meta import cache_end, cache_end_update
+        speaks, end = cache_end(usage)
+        if not speaks or (end == self._cache_ends.get(sid) and not (restate and end is not None)):
+            return
+        self._cache_ends[sid] = end
+        if self._conn:
+            await self._conn.session_update(session_id=editor_id, update=cache_end_update(end))
 
     async def _project_title(self, sid, editor_id, title):
         """A new title (auto-title's ``session.info``, a rename's ``session.updated``) as main's
